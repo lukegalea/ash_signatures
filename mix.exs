@@ -62,7 +62,7 @@ defmodule AshSignatures.MixProject do
   # scripts/check-boundary.sh fails CI if one does.
   defp deps do
     [
-      {:ash, "~> 3.37"},
+      {:ash, "~> 3.39"},
       {:spark, "~> 2.7"},
       {:ash_state_machine, "~> 0.2"},
       # RFC 8785 canonical JSON, for the documents digest and the completion record,
