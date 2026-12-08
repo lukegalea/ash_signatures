@@ -23,6 +23,13 @@ defmodule AshSignatures.MixProject do
       elixirc_paths: elixirc_paths(Mix.env()),
       aliases: aliases(),
       deps: deps(),
+      # ash pinned at 3.39.2: ash 3.40.0's persisted action_inputs lookup
+      # (`Ash.Resource.Info.action_inputs/2`) refuses fragment-backed
+      # resources, breaking this repo's CI compile of test/support/domain.ex
+      # ("AshSignatures.Test.Request is not a Spark DSL module"). Waiving
+      # the medium advisory EEF-CVE-2026-141127 (GHSA-c5mm-c94g-vcg5)
+      # following the ash_enterprise waiver precedent for the same failure.
+      hex: [ignore_advisories: ["EEF-CVE-2026-141127"]],
       docs: &docs/0,
       description: @description,
       package: package(),
