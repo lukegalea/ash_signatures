@@ -17,7 +17,7 @@ defmodule AshSignatures.Signer.Changes.Act do
 
   import Ash.Expr
 
-  alias AshSignatures.{Digest, Internal}
+  alias AshSignatures.Internal
   alias AshSignatures.Request.Info
 
   @types [
@@ -48,11 +48,21 @@ defmodule AshSignatures.Signer.Changes.Act do
     signer = changeset.data
 
     changeset
-    |> Ash.Changeset.filter(expr(status == ^signer.status))
+    |> fence(type, signer)
     |> transition(type, signer)
     |> Ash.Changeset.before_action(&check_request(&1, type, context))
     |> Ash.Changeset.after_action(&follow(&1, &2, type, context))
   end
+
+  # A signer's own act is fenced on the status it read. The package's withdraw and
+  # sign-on-copy writes are fenced on the signer not having acted yet: another signer of the
+  # same request may view at the same moment a decline or a completing copy withdraws or
+  # signs them, and that must not fail the decline or the copy.
+  defp fence(changeset, type, _signer) when type in [:withdrawn, :signed_on_copy],
+    do: Ash.Changeset.filter(changeset, expr(status in ^Internal.open_signer_states()))
+
+  defp fence(changeset, _type, signer),
+    do: Ash.Changeset.filter(changeset, expr(status == ^signer.status))
 
   defp transition(changeset, :notified, _signer),
     do: changeset |> AshStateMachine.transition_state(:notified) |> stamp(:notified_at)
@@ -94,14 +104,21 @@ defmodule AshSignatures.Signer.Changes.Act do
        do: changeset |> AshStateMachine.transition_state(type) |> stamp(:ended_at)
 
   # The request is read once, before the write: an act on a request that cannot be read
-  # here (another tenant's, say) or has passed its `expires_at` is refused, and a signature
-  # records the hash of what was shown: each document as it stands.
+  # here (another tenant's, say), that has ended or has passed its `expires_at` is refused.
+  # An act that moves the request on (a signature, a decline, a request for changes) reads it
+  # with its row locked, so two signers of a parallel request acting at once are taken one
+  # after the other.
   defp check_request(changeset, type, context)
        when type in [:viewed, :consented, :signed, :declined, :changes_requested] do
     opts = Internal.opts(changeset, context)
     request_resource = AshSignatures.Member.Dsl.request(changeset.resource)
 
-    case Internal.get_request(request_resource, changeset.data.request_id, opts) do
+    request =
+      if type in [:signed, :declined, :changes_requested],
+        do: Internal.lock_request(request_resource, changeset.data.request_id, opts),
+        else: Internal.get_request(request_resource, changeset.data.request_id, opts)
+
+    case request do
       nil ->
         invalid(changeset, "the signer's request was not found")
 
@@ -112,19 +129,36 @@ defmodule AshSignatures.Signer.Changes.Act do
 
   defp check_request(changeset, _type, _context), do: changeset
 
+  # A view records the documents as they stand (`viewed_sha256`). A signature is over what
+  # the signer last viewed: when the documents no longer stand that way (another signer of a
+  # parallel request signed in between, and their signature was stamped in), it is refused
+  # until the signer views them again.
   defp check_open_request(changeset, type, request_resource, request, opts) do
     cond do
+      request.status not in Internal.open_request_states() ->
+        invalid(changeset, "the request has ended (#{request.status})")
+
       request.expires_at && DateTime.compare(Internal.now(), request.expires_at) != :lt ->
         invalid(changeset, "the request expired at #{DateTime.to_iso8601(request.expires_at)}")
 
-      type == :signed ->
-        shown =
-          request_resource
-          |> Internal.documents(request.id, opts)
-          |> Enum.map(&(&1.current_sha256 || &1.source_sha256))
-          |> Digest.shown()
+      type == :viewed ->
+        standing = Internal.standing_sha256(request_resource, request.id, opts)
+        Ash.Changeset.force_change_attribute(changeset, :viewed_sha256, standing)
 
-        Ash.Changeset.force_change_attribute(changeset, :shown_sha256, shown)
+      type == :signed ->
+        standing = Internal.standing_sha256(request_resource, request.id, opts)
+
+        case changeset.data.viewed_sha256 do
+          ^standing ->
+            Ash.Changeset.force_change_attribute(changeset, :shown_sha256, standing)
+
+          # Viewed before `viewed_sha256` was recorded: what they were shown is not known.
+          nil ->
+            view_again(changeset, :view_not_recorded)
+
+          _ ->
+            view_again(changeset, :documents_changed)
+        end
 
       true ->
         changeset
@@ -277,6 +311,13 @@ defmodule AshSignatures.Signer.Changes.Act do
 
   defp stamp(changeset, attribute),
     do: Ash.Changeset.force_change_attribute(changeset, attribute, Internal.now())
+
+  defp view_again(changeset, reason),
+    do:
+      Ash.Changeset.add_error(
+        changeset,
+        AshSignatures.Errors.ViewAgain.exception(reason: reason, signer_id: changeset.data.id)
+      )
 
   defp invalid(changeset, message),
     do:
