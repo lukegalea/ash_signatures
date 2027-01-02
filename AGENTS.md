@@ -37,3 +37,8 @@ and ask a human. If you cannot open the link, these rules from it still apply:
 CI runs `mix format --check-formatted`, `mix credo --strict`, `mix compile --force --warnings-as-errors` (test and
 dev), `mix test` against Postgres 16, `mix ash.codegen --check`, `mix dialyzer`, `mix docs`,
 `mix deps.unlock --check-unused`, `mix deps.audit`, `mix hex.audit`, the boundary check and its self-test, and REUSE.
+
+`scripts/check-usage-rules` also fails when a change to what `lib/` offers its
+callers (functions, options, actions, tasks, refusals) leaves `usage-rules.md`
+as it was. Update the rules in the same pull request; only when callers need no
+new rule, end the commit message with `Usage-rules: unchanged, <why>`.
